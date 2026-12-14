@@ -1,0 +1,396 @@
+name: Build Aqood Pro Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-android-apk:
+    name: Build Aqood Pro Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP archive (if present) & locate project directory
+        run: |
+          SEARCH_ROOT="."
+          ZIPS=$(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip_src/*")
+          if [ -n "$ZIPS" ]; then
+            rm -rf _zip_src
+            mkdir -p _zip_src
+            while IFS= read -r -d '' zfile; do
+              echo "Extracting ZIP: $zfile"
+              unzip -o "$zfile" -d _zip_src
+            done < <(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip_src/*" -print0)
+            SEARCH_ROOT="_zip_src"
+          fi
+
+          PKG_FILE=$(find "$SEARCH_ROOT" -maxdepth 4 -type f -name "package.json" -not -path "*/node_modules/*" -not -path "*/.git/*" | head -n 1)
+          if [ -z "$PKG_FILE" ]; then
+            echo "ERROR: Could not find package.json."
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR=$(cd "$(dirname "$PKG_FILE")" && pwd)
+          REPO_ROOT=$(pwd)
+          echo "Found project at: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "REPO_ROOT=$REPO_ROOT" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & Capacitor 6
+        run: |
+          cd "$PROJECT_DIR"
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps @capacitor/cli@6 @capacitor/android@6
+
+      - name: Build production web bundle (with .env Turso config)
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+          SECRET_TURSO_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          SECRET_TURSO_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          SECRET_ADMIN_PASS: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          cd "$PROJECT_DIR"
+          eval "$(node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const candidates = [
+              "aqod", "aqod.txt", ".env", "evn", ".env.txt", "evn.txt",
+              path.join(process.env.REPO_ROOT || ".", "aqod"),
+              path.join(process.env.REPO_ROOT || ".", "aqod.txt"),
+              path.join(process.env.REPO_ROOT || ".", ".env"),
+              path.join(process.env.REPO_ROOT || ".", "evn"),
+              path.join(process.env.REPO_ROOT || ".", ".env.txt"),
+              path.join(process.env.REPO_ROOT || ".", "evn.txt"),
+            ];
+            const map = {};
+            let usedFile = "";
+            for (const c of candidates) {
+              if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+                usedFile = c;
+                const raw = fs.readFileSync(c, "utf8").replace(/^\uFEFF/, "");
+                for (const r of raw.split(/\r?\n/)) {
+                  const line = r.trim().replace(/^export\s+/, "");
+                  if (!line || line.startsWith("#")) continue;
+                  const idx = line.indexOf("=");
+                  if (idx <= 0) continue;
+                  const k = line.slice(0, idx).trim();
+                  let v = line.slice(idx + 1).trim();
+                  if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("\x27") && v.endsWith("\x27"))) v = v.slice(1, -1);
+                  if (v) map[k] = v;
+                }
+                if (map.TURSO_DATABASE_URL || map.VITE_TURSO_DATABASE_URL) break;
+              }
+            }
+            const url = process.env.SECRET_TURSO_URL || map.TURSO_DATABASE_URL || map.VITE_TURSO_DATABASE_URL || "";
+            const token = process.env.SECRET_TURSO_TOKEN || map.TURSO_AUTH_TOKEN || map.VITE_TURSO_AUTH_TOKEN || "";
+            const admin = process.env.SECRET_ADMIN_PASS || map.ADMIN_PASSWORD || map.VITE_ADMIN_PASSWORD || "";
+            console.log("export FOUND_ENV_FILE=" + JSON.stringify(usedFile));
+            console.log("export VITE_TURSO_DATABASE_URL=" + JSON.stringify(url));
+            console.log("export VITE_TURSO_AUTH_TOKEN=" + JSON.stringify(token));
+            console.log("export VITE_ADMIN_PASSWORD=" + JSON.stringify(admin));
+          ')"
+          echo "Env file detected: ${FOUND_ENV_FILE:-NONE}"
+          echo "Turso URL present: $([ -n "$VITE_TURSO_DATABASE_URL" ] && echo YES || echo NO)"
+          echo "Turso Token present: $([ -n "$VITE_TURSO_AUTH_TOKEN" ] && echo YES || echo NO)"
+          npm run build
+          if [ ! -f dist/index.html ]; then
+            echo "ERROR: dist/index.html was not generated."
+            exit 1
+          fi
+
+      - name: Prepare Capacitor Android project
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
+            cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.aqoodpro.app",
+            "appName": "عقود برو",
+            "webDir": "dist",
+            "backgroundColor": "#F7F9FC",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
+          fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            // Install AqoodPrinterPlugin.java & register in MainActivity.java
+            const javaPkgDir = path.join("android", "app", "src", "main", "java", "com", "aqoodpro", "app");
+            fs.mkdirSync(javaPkgDir, { recursive: true });
+            const pluginSrc = path.join("native", "android", "AqoodPrinterPlugin.java");
+            if (!fs.existsSync(pluginSrc)) {
+              throw new Error("Missing native plugin source: " + pluginSrc);
+            }
+            fs.copyFileSync(pluginSrc, path.join(javaPkgDir, "AqoodPrinterPlugin.java"));
+
+            const mainActivityPath = path.join(javaPkgDir, "MainActivity.java");
+            const mainActivityJava = [
+              "package com.aqoodpro.app;",
+              "",
+              "import android.os.Bundle;",
+              "import com.getcapacitor.BridgeActivity;",
+              "",
+              "public class MainActivity extends BridgeActivity {",
+              "    @Override",
+              "    public void onCreate(Bundle savedInstanceState) {",
+              "        registerPlugin(AqoodPrinterPlugin.class);",
+              "        super.onCreate(savedInstanceState);",
+              "    }",
+              "}",
+              ""
+            ].join("\n");
+            fs.writeFileSync(mainActivityPath, mainActivityJava, "utf8");
+
+            const manifestPath = path.join("android", "app", "src", "main", "AndroidManifest.xml");
+            if (fs.existsSync(manifestPath)) {
+              let xml = fs.readFileSync(manifestPath, "utf8");
+              const extraEntries = [
+                "<uses-permission android:name=\"android.permission.CAMERA\" />",
+                "<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />",
+                "<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />",
+                "<uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\" />",
+                "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />",
+                "<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\" />",
+                "<uses-permission android:name=\"android.permission.CHANGE_WIFI_MULTICAST_STATE\" />",
+                "<uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />",
+                "<uses-feature android:name=\"android.hardware.camera.autofocus\" android:required=\"false\" />",
+                "<uses-feature android:name=\"android.hardware.usb.host\" android:required=\"false\" />"
+              ];
+              const missing = extraEntries.filter((line) => {
+                const m = line.match(/android:name="([^"]+)"/);
+                return m && !xml.includes('"' + m[1] + '"');
+              });
+              if (missing.length > 0) {
+                xml = xml.replace("</manifest>", "    " + missing.join("\n    ") + "\n</manifest>");
+              }
+              if (!xml.includes("requestLegacyExternalStorage")) {
+                xml = xml.replace("<application", "<application android:requestLegacyExternalStorage=\"true\"");
+              }
+              if (!xml.includes("usesCleartextTraffic")) {
+                xml = xml.replace("<application", "<application android:usesCleartextTraffic=\"true\"");
+              }
+              if (!xml.includes("android.hardware.usb.action.USB_DEVICE_ATTACHED")) {
+                xml = xml.replace(
+                  "</activity>",
+                  "            <intent-filter>\n                <action android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\" />\n            </intent-filter>\n            <meta-data\n                android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\"\n                android:resource=\"@xml/usb_device_filter\" />\n        </activity>"
+                );
+              }
+              fs.writeFileSync(manifestPath, xml, "utf8");
+            }
+
+            const stylesPath = path.join("android", "app", "src", "main", "res", "values", "styles.xml");
+            if (fs.existsSync(stylesPath)) {
+              let styles = fs.readFileSync(stylesPath, "utf8");
+              if (!styles.includes("android:windowBackground")) {
+                styles = styles.replace(
+                  "</style>",
+                  "        <item name=\"android:windowBackground\">#F7F9FC</item>\n    </style>"
+                );
+                fs.writeFileSync(stylesPath, styles, "utf8");
+              }
+            }
+
+            const usbFilterPath = path.join("android", "app", "src", "main", "res", "xml", "usb_device_filter.xml");
+            fs.mkdirSync(path.dirname(usbFilterPath), { recursive: true });
+            fs.writeFileSync(
+              usbFilterPath,
+              `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <usb-device class="7" />\n</resources>\n`,
+              "utf8"
+            );
+
+            const filePathsPath = path.join("android", "app", "src", "main", "res", "xml", "file_paths.xml");
+            fs.mkdirSync(path.dirname(filePathsPath), { recursive: true });
+            fs.writeFileSync(
+              filePathsPath,
+              `<?xml version="1.0" encoding="utf-8"?>\n<paths xmlns:android="http://schemas.android.com/apk/res/android">\n    <external-path name="my_images" path="." />\n    <external-files-path name="my_external_files" path="." />\n    <cache-path name="my_cache_images" path="." />\n    <external-cache-path name="my_external_cache" path="." />\n    <files-path name="my_files" path="." />\n</paths>\n`,
+              "utf8"
+            );
+
+            // Replace ALL default Capacitor launcher icons & splash screen assets with custom Aqood Pro icons
+            const androidResDir = path.join("android", "app", "src", "main", "res");
+            const customResDir = path.join("resources", "android", "res");
+            if (!fs.existsSync(customResDir)) {
+              throw new Error("Missing custom Android icon resources at " + customResDir);
+            }
+
+            if (fs.existsSync(androidResDir)) {
+              for (const entry of fs.readdirSync(androidResDir, { withFileTypes: true })) {
+                if (!entry.isDirectory()) continue;
+                if (entry.name.startsWith("mipmap-") || entry.name.startsWith("drawable")) {
+                  const subDir = path.join(androidResDir, entry.name);
+                  for (const file of fs.readdirSync(subDir)) {
+                    if (/^(ic_launcher|splash)/i.test(file)) {
+                      fs.rmSync(path.join(subDir, file), { force: true });
+                    }
+                  }
+                }
+              }
+            }
+
+            const colorsXmlPath = path.join(androidResDir, "values", "colors.xml");
+            if (fs.existsSync(colorsXmlPath)) {
+              let colorsXml = fs.readFileSync(colorsXmlPath, "utf8");
+              colorsXml = colorsXml.replace(/<color\s+name="ic_launcher_background"[^>]*>.*?<\/color>\s*/g, "");
+              fs.writeFileSync(colorsXmlPath, colorsXml, "utf8");
+            }
+
+            const copyRecursive = (src, dest) => {
+              fs.mkdirSync(dest, { recursive: true });
+              for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+                const srcPath = path.join(src, entry.name);
+                const destPath = path.join(dest, entry.name);
+                if (entry.isDirectory()) {
+                  copyRecursive(srcPath, destPath);
+                } else {
+                  fs.copyFileSync(srcPath, destPath);
+                }
+              }
+            };
+            copyRecursive(customResDir, androidResDir);
+
+            const verifyIcon = path.join(androidResDir, "mipmap-xxxhdpi", "ic_launcher.png");
+            if (!fs.existsSync(verifyIcon)) {
+              throw new Error("Custom ic_launcher.png was not copied to " + verifyIcon);
+            }
+            console.log("Installed custom Android launcher icons & splash screen cleanly.");
+
+            // Configure fixed release signing keystore + monotonically increasing versionCode
+            const destKeystore = path.join("android", "app", "aqood-release.p12");
+            const secretB64 = (process.env.ANDROID_KEYSTORE_BASE64 || "").trim();
+            if (secretB64) {
+              fs.writeFileSync(destKeystore, Buffer.from(secretB64, "base64"));
+              console.log("Installed release keystore from GitHub Secret.");
+            } else {
+              const bundledKeystore = path.join("native", "android", "aqood-release.p12");
+              if (!fs.existsSync(bundledKeystore)) {
+                throw new Error("Missing fixed release keystore: " + bundledKeystore);
+              }
+              fs.copyFileSync(bundledKeystore, destKeystore);
+              console.log("Installed fixed project release keystore.");
+            }
+
+            const ksStorePass = process.env.ANDROID_KEYSTORE_PASSWORD || "AqoodPro2026ReleaseKey";
+            const ksAlias = process.env.ANDROID_KEY_ALIAS || "aqoodpro";
+            const ksKeyPass = process.env.ANDROID_KEY_PASSWORD || ksStorePass;
+
+            const ksPropsContent = [
+              "storeFile=aqood-release.p12",
+              "storeType=PKCS12",
+              "storePassword=" + ksStorePass,
+              "keyAlias=" + ksAlias,
+              "keyPassword=" + ksKeyPass,
+              ""
+            ].join("\n");
+            fs.writeFileSync(path.join("android", "keystore.properties"), ksPropsContent, "utf8");
+
+            const appBuildGradlePath = path.join("android", "app", "build.gradle");
+            if (!fs.existsSync(appBuildGradlePath)) {
+              throw new Error("Missing android/app/build.gradle");
+            }
+            let gradle = fs.readFileSync(appBuildGradlePath, "utf8");
+
+            const runNum = Math.max(1, Number.parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10) || 1);
+            const nextVersionCode = runNum + 1;
+            const nextVersionName = "1.0." + runNum;
+
+            if (!/versionCode\s+\d+/.test(gradle)) {
+              throw new Error("Could not find versionCode in android/app/build.gradle");
+            }
+            gradle = gradle.replace(/versionCode\s+\d+/, "versionCode " + nextVersionCode);
+            gradle = gradle.replace(/versionName\s+"[^"]*"/, "versionName \"" + nextVersionName + "\"");
+
+            if (!gradle.includes("signingConfigs")) {
+              const signingBlock = [
+                "    signingConfigs {",
+                "        release {",
+                "            def ksPropsFile = rootProject.file(\"keystore.properties\")",
+                "            def ksProps = new java.util.Properties()",
+                "            if (ksPropsFile.exists()) {",
+                "                ksPropsFile.withInputStream { ksProps.load(it) }",
+                "            }",
+                "            storeFile file(\"aqood-release.p12\")",
+                "            storeType ksProps.getProperty(\"storeType\", \"PKCS12\")",
+                "            storePassword ksProps.getProperty(\"storePassword\")",
+                "            keyAlias ksProps.getProperty(\"keyAlias\")",
+                "            keyPassword ksProps.getProperty(\"keyPassword\")",
+                "        }",
+                "    }"
+              ].join("\n");
+              gradle = gradle.replace(/(\bbuildTypes\s*\{)/, signingBlock + "\n$1");
+            }
+
+            if (!/signingConfig\s+signingConfigs\.release/.test(gradle)) {
+              gradle = gradle.replace(
+                /(buildTypes\s*\{[\s\S]*?\brelease\s*\{)/,
+                "$1\n            signingConfig signingConfigs.release"
+              );
+            }
+
+            fs.writeFileSync(appBuildGradlePath, gradle, "utf8");
+            console.log("Configured release signing & versionCode=" + nextVersionCode + " versionName=" + nextVersionName);
+          '
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Verify Keystore & Build Signed Release Android APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          cd "$PROJECT_DIR/android"
+          KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-AqoodPro2026ReleaseKey}"
+          keytool -list -keystore app/aqood-release.p12 -storetype PKCS12 -storepass "$KS_PASS"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "ERROR: Signed release APK was not generated at $RELEASE_APK"
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          APKSIGNER_BIN=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER_BIN" ]; then
+            "$APKSIGNER_BIN" verify --print-certs "$RELEASE_APK"
+          fi
+
+          mv "$RELEASE_APK" app/build/outputs/apk/release/Aqood-Pro-Release.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aqood-Pro-Android-APK
+          path: "**/android/app/build/outputs/apk/release/*.apk"
+          if-no-files-found: error
